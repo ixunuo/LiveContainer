@@ -92,7 +92,7 @@ struct SideStoreIntentCaller {
     @objc(performRefreshForRealWithIdentifier:mangledTypeName:server:)
     func performRefreshForReal(identifier: String, mangledTypeName: String, server: any RefreshServer) {
         Task {
-            let anisetteSeedState = ensureAnisetteServerListExists()
+            let anisetteSeedState = await ensureAnisetteServerList()
             do {
                 var obs: NSKeyValueObservation? = nil
                 try await SideStoreIntentCaller.shared.callRefreshIntent2(identifier: identifier, mangledTypeName: mangledTypeName) { progress in
@@ -119,27 +119,104 @@ private struct SeedAnisetteServer: Codable {
     let isHidden: Bool
 }
 
-/// SideStore keeps its Anisette server list in its Documents directory and normally refreshes it when the app
-/// launches. A refresh that runs without the app can find it empty and fail with "no servers configured",
-/// so make sure the default server is there before the intent runs.
-private func ensureAnisetteServerListExists() -> String {
+private struct OfficialServerList: Decodable {
+    struct Server: Decodable {
+        let name: String
+        let address: String
+    }
+    let servers: [Server]
+}
+
+/// SideStore keeps its Anisette server list in its Documents directory and normally refreshes it when
+/// the app launches. A refresh that runs without the app can find it missing, or pointing at servers
+/// that are down (the stock `ani.sidestore.io` has answered 5xx), so before the intent runs: keep a
+/// list whose servers still answer, otherwise rebuild it from servers.sidestore.io, reachable first.
+private func ensureAnisetteServerList() async -> String {
     let fileManager = FileManager.default
     guard let documentsURL = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first else {
         return "failedNoDocumentsDir"
     }
     let serversURL = documentsURL.appendingPathComponent("anisette-servers.json")
-    if fileManager.fileExists(atPath: serversURL.path) {
-        return "skippedExists"
+
+    var existing: [SeedAnisetteServer] = []
+    if let data = try? Data(contentsOf: serversURL),
+       let decoded = try? JSONDecoder().decode([SeedAnisetteServer].self, from: data) {
+        existing = decoded
+    }
+    if !existing.isEmpty, !(await reachableAddresses(existing.map(\.address))).isEmpty {
+        return "keptExisting"
     }
 
-    let servers = [SeedAnisetteServer(name: "SideStore", address: "https://ani.sidestore.io", isHidden: false)]
+    guard let official = await fetchOfficialServers() else {
+        guard existing.isEmpty else {
+            return "fetchFailedKeptExisting"
+        }
+        let fallback = [
+            SeedAnisetteServer(name: "SideStore (.zip)", address: "https://ani.sidestore.zip", isHidden: false),
+            SeedAnisetteServer(name: "SideStore (.xyz)", address: "https://ani.846969.xyz", isHidden: false)
+        ]
+        return write(servers: fallback, to: serversURL) ? "writtenFallback" : "failedWrite"
+    }
+
+    let reachable = await reachableAddresses(official.map(\.address))
+    let ordered = official.filter { reachable.contains($0.address) } + official.filter { !reachable.contains($0.address) }
+    let servers = ordered.map { SeedAnisetteServer(name: $0.name, address: $0.address, isHidden: false) }
+    guard write(servers: servers, to: serversURL) else {
+        return "failedWrite"
+    }
+    return "written\(reachable.count)/\(servers.count)"
+}
+
+private func write(servers: [SeedAnisetteServer], to url: URL) -> Bool {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = .prettyPrinted
+    guard let data = try? encoder.encode(servers) else {
+        return false
+    }
     do {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .prettyPrinted
-        try encoder.encode(servers).write(to: serversURL, options: .atomic)
-        return "written"
+        try data.write(to: url, options: .atomic)
+        return true
     } catch {
-        return "failed(\(error.localizedDescription))"
+        return false
+    }
+}
+
+private func fetchOfficialServers() async -> [OfficialServerList.Server]? {
+    guard let url = URL(string: "https://servers.sidestore.io/servers.json") else {
+        return nil
+    }
+    var request = URLRequest(url: url)
+    request.timeoutInterval = 8
+    guard let (data, _) = try? await URLSession.shared.data(for: request),
+          let list = try? JSONDecoder().decode(OfficialServerList.self, from: data),
+          !list.servers.isEmpty else {
+        return nil
+    }
+    return list.servers
+}
+
+// short GET per server; anything that answers below 500 is considered usable
+private func reachableAddresses(_ addresses: [String]) async -> Set<String> {
+    await withTaskGroup(of: (String, Bool).self) { group in
+        for address in Set(addresses) {
+            group.addTask {
+                guard let url = URL(string: address) else {
+                    return (address, false)
+                }
+                var request = URLRequest(url: url)
+                request.timeoutInterval = 5
+                guard let (_, response) = try? await URLSession.shared.data(for: request),
+                      let http = response as? HTTPURLResponse else {
+                    return (address, false)
+                }
+                return (address, http.statusCode < 500)
+            }
+        }
+        var reachable: Set<String> = []
+        for await (address, ok) in group where ok {
+            reachable.insert(address)
+        }
+        return reachable
     }
 }
 
