@@ -331,7 +331,9 @@ enum LCSideStoreSupport {
             dates.append(profile.expiration)
         }
         let records = LCStoreDatabase.entries()
-        for identifier in [LCStoreDatabase.sideStoreBundleIdentifier, LCLiveContainerApp.bundleIdentifier].compactMap({ $0 }) {
+        // SideStore records itself under the hooked "com.kdt.livecontainer" (SideStoreHooks.m) and, via
+        // resignedBundleIdentifier, under LiveContainer's real signed identifier
+        for identifier in [LCStoreDatabase.selfRecordBundleIdentifier, LCStoreDatabase.sideStoreBundleIdentifier, LCLiveContainerApp.bundleIdentifier].compactMap({ $0 }) {
             if let date = records[identifier] {
                 dates.append(date)
             }
@@ -369,6 +371,8 @@ enum LCExpiry {
 // CoreData container ("AltStore").
 enum LCStoreDatabase {
     static let sideStoreBundleIdentifier = "com.SideStore.SideStore"
+    // what SideStoreHooks.m makes Bundle.appbundleIdentifier return, i.e. StoreApp.altstoreAppID
+    static let selfRecordBundleIdentifier = "com.kdt.livecontainer"
 
     // bundle identifier -> expiration, merged from the app group cache and every readable store file
     static func entries() -> [String: Date] {
@@ -410,30 +414,61 @@ enum LCStoreDatabase {
         }
         defer { sqlite3_close(db) }
 
-        // CoreData stores this attribute as REAL seconds since 2001-01-01
+        // CoreData stores this attribute as REAL seconds since 2001-01-01. A row is keyed both by its
+        // original bundle identifier and by the identifier it was resigned with: SideStore's own row
+        // carries the hooked "com.kdt.livecontainer" as bundleIdentifier and LiveContainer's real
+        // (signed) identifier as resignedBundleIdentifier.
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT ZBUNDLEIDENTIFIER, ZEXPIRATIONDATE FROM ZINSTALLEDAPP", -1, &stmt, nil) == SQLITE_OK else {
-            return [:]
+        var hasResignedColumn = true
+        if sqlite3_prepare_v2(db, "SELECT ZBUNDLEIDENTIFIER, ZEXPIRATIONDATE, ZRESIGNEDBUNDLEIDENTIFIER FROM ZINSTALLEDAPP", -1, &stmt, nil) != SQLITE_OK {
+            sqlite3_finalize(stmt)
+            stmt = nil
+            hasResignedColumn = false
+            guard sqlite3_prepare_v2(db, "SELECT ZBUNDLEIDENTIFIER, ZEXPIRATIONDATE FROM ZINSTALLEDAPP", -1, &stmt, nil) == SQLITE_OK else {
+                return [:]
+            }
         }
         defer { sqlite3_finalize(stmt) }
 
         var result: [String: Date] = [:]
         while sqlite3_step(stmt) == SQLITE_ROW {
-            guard let rawIdentifier = sqlite3_column_text(stmt, 0),
-                  sqlite3_column_type(stmt, 1) != SQLITE_NULL else {
+            guard sqlite3_column_type(stmt, 1) != SQLITE_NULL else {
                 continue
             }
-            let identifier = String(cString: rawIdentifier)
             let date = Date(timeIntervalSinceReferenceDate: sqlite3_column_double(stmt, 1))
-            if let existing = result[identifier], existing >= date {
-                continue
+            var identifiers: [String] = []
+            if let raw = sqlite3_column_text(stmt, 0) {
+                identifiers.append(String(cString: raw))
             }
-            result[identifier] = date
+            if hasResignedColumn, let raw = sqlite3_column_text(stmt, 2) {
+                identifiers.append(String(cString: raw))
+            }
+            for identifier in identifiers {
+                if let existing = result[identifier], existing >= date {
+                    continue
+                }
+                result[identifier] = date
+            }
         }
         return result
     }
 
     static func storeURLs() -> [URL] {
+        var urls: [URL] = []
+        func add(_ url: URL) {
+            if FileManager.default.fileExists(atPath: url.path), !urls.contains(url) {
+                urls.append(url)
+            }
+        }
+        // SideStore's PersistentContainer keeps the store in <altstoreSharedDirectory>/Database, and
+        // SideStoreHooks points altstoreAppGroup at LiveContainer's own app group, so this is where the
+        // live store actually is ("SideStore.sqlite" on current builds, "AltStore.sqlite" on older ones)
+        if let appGroup = LCSharedUtils.appGroupPath() {
+            add(appGroup.appendingPathComponent("Database/SideStore.sqlite"))
+            add(appGroup.appendingPathComponent("Database/AltStore.sqlite"))
+        }
+
+        // legacy / fallback layouts under the built-in SideStore's home
         var homes: [URL] = []
         if let documents = LCGuestAppList.privateDocURL() {
             homes.append(documents.appendingPathComponent("SideStore"))
@@ -441,24 +476,18 @@ enum LCStoreDatabase {
         if let appGroup = LCSharedUtils.appGroupPath() {
             homes.append(appGroup.appendingPathComponent("SideStore"))
         }
-        var urls: [URL] = []
         for home in homes {
-            // the nightly names its CoreData store after the app ("SideStore.sqlite"); older builds
-            // used "AltStore.sqlite"
             for relativePath in ["Library/Application Support/SideStore.sqlite",
                                  "Library/Application Support/AltStore.sqlite",
                                  "Library/Application Support/SideStore/SideStore.sqlite",
                                  "Library/Application Support/AltStore/AltStore.sqlite"] {
-                let url = home.appendingPathComponent(relativePath)
-                if FileManager.default.fileExists(atPath: url.path), !urls.contains(url) {
-                    urls.append(url)
-                }
+                add(home.appendingPathComponent(relativePath))
             }
             // tolerate layout differences: any sqlite file directly under Application Support
             let support = home.appendingPathComponent("Library/Application Support")
             if let contents = try? FileManager.default.contentsOfDirectory(at: support, includingPropertiesForKeys: nil) {
-                for item in contents where item.pathExtension == "sqlite" && !urls.contains(item) {
-                    urls.append(item)
+                for item in contents where item.pathExtension == "sqlite" {
+                    add(item)
                 }
             }
         }
@@ -515,8 +544,12 @@ enum LCLiveContainerApp {
         if let profile = LCInstalledProfile.profile() {
             dates.append(profile.expiration)
         }
-        if let bundleIdentifier, let date = LCStoreDatabase.entries()[bundleIdentifier] {
-            dates.append(date)
+        // the store keys this app by its resigned identifier, or by the hooked original one
+        let records = LCStoreDatabase.entries()
+        for identifier in [bundleIdentifier, LCStoreDatabase.selfRecordBundleIdentifier].compactMap({ $0 }) {
+            if let date = records[identifier] {
+                dates.append(date)
+            }
         }
         return dates
     }

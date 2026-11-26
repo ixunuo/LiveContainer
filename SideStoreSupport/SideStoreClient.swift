@@ -295,34 +295,56 @@ public final class LCStoreExpiryPublisher: NSObject {
         }
         defer { sqlite3_close(db) }
 
-        // CoreData stores these attributes as REAL seconds since 2001-01-01
+        // CoreData stores these attributes as REAL seconds since 2001-01-01. Each row is published under
+        // its original bundle identifier and under the one it was resigned with (SideStore's own row is
+        // "com.kdt.livecontainer" / LiveContainer's real signed identifier).
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT ZBUNDLEIDENTIFIER, ZEXPIRATIONDATE, ZREFRESHEDDATE FROM ZINSTALLEDAPP", -1, &stmt, nil) == SQLITE_OK else {
-            return nil
+        var hasResignedColumn = true
+        if sqlite3_prepare_v2(db, "SELECT ZBUNDLEIDENTIFIER, ZEXPIRATIONDATE, ZREFRESHEDDATE, ZRESIGNEDBUNDLEIDENTIFIER FROM ZINSTALLEDAPP", -1, &stmt, nil) != SQLITE_OK {
+            sqlite3_finalize(stmt)
+            stmt = nil
+            hasResignedColumn = false
+            guard sqlite3_prepare_v2(db, "SELECT ZBUNDLEIDENTIFIER, ZEXPIRATIONDATE, ZREFRESHEDDATE FROM ZINSTALLEDAPP", -1, &stmt, nil) == SQLITE_OK else {
+                return nil
+            }
         }
         defer { sqlite3_finalize(stmt) }
 
         var result: [String: StoreEntry] = [:]
         while sqlite3_step(stmt) == SQLITE_ROW {
-            guard let rawIdentifier = sqlite3_column_text(stmt, 0),
-                  sqlite3_column_type(stmt, 1) != SQLITE_NULL else {
+            guard sqlite3_column_type(stmt, 1) != SQLITE_NULL else {
                 continue
             }
-            let identifier = String(cString: rawIdentifier)
             let expiration = sqlite3_column_double(stmt, 1)
-            if let existing = result[identifier], existing.exp >= expiration {
-                continue
-            }
             let refreshed = sqlite3_column_type(stmt, 2) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 2)
-            result[identifier] = StoreEntry(exp: expiration, refreshed: refreshed)
+            var identifiers: [String] = []
+            if let raw = sqlite3_column_text(stmt, 0) {
+                identifiers.append(String(cString: raw))
+            }
+            if hasResignedColumn, let raw = sqlite3_column_text(stmt, 3) {
+                identifiers.append(String(cString: raw))
+            }
+            for identifier in identifiers {
+                if let existing = result[identifier], existing.exp >= expiration {
+                    continue
+                }
+                result[identifier] = StoreEntry(exp: expiration, refreshed: refreshed)
+            }
         }
         return result
     }
 
     private static func storeURLs() -> [URL] {
+        // SideStore's PersistentContainer keeps the store in <altstoreSharedDirectory>/Database, and
+        // SideStoreHooks points altstoreAppGroup at LiveContainer's own app group
+        var fixedURLs: [URL] = []
+        if let groupURL = LCSharedUtils.appGroupPath() {
+            fixedURLs.append(groupURL.appendingPathComponent("Database/SideStore.sqlite"))
+            fixedURLs.append(groupURL.appendingPathComponent("Database/AltStore.sqlite"))
+        }
         let home = URL(fileURLWithPath: NSHomeDirectory())
-        // LiveProcess: HOME is the store container; LiveContainer itself: the store lives under Documents
-        let fixedURLs = [
+        // legacy layouts. LiveProcess: HOME is the store container; LiveContainer itself: under Documents
+        fixedURLs += [
             home.appendingPathComponent("Library/Application Support/SideStore.sqlite"),
             home.appendingPathComponent("Library/Application Support/AltStore.sqlite"),
             home.appendingPathComponent("Library/Application Support/SideStore/SideStore.sqlite"),
