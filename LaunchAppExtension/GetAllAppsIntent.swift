@@ -39,7 +39,7 @@ struct GetAllAppsIntent: AppIntent {
             lcSharedDefaults.set("builtinSideStore", forKey: "LCLaunchExtensionBundleID")
             lcSharedDefaults.set(Date.now, forKey: "LCLaunchExtensionLaunchDate")
             let sideStoreURL = URL(string: "sidestore://")!
-            try await LaunchAppExtension().openURL(launchOptions: ["url": sideStoreURL])
+            try await LaunchAppIntent().openURL(launchOptions: ["url": sideStoreURL])
             return .result()
         }
         if app.isLiveContainerSelf {
@@ -48,7 +48,7 @@ struct GetAllAppsIntent: AppIntent {
             guard let uiURL = LCLaunchURLBuilder.launchURL(bundleName: "ui", containerName: nil) else {
                 throw LCGuestAppError("Could not build the LiveContainer URL.")
             }
-            try await LaunchAppExtension().openURL(launchOptions: ["url": uiURL])
+            try await LaunchAppIntent().openURL(launchOptions: ["url": uiURL])
             return .result()
         }
         if let emptyMessage = app.emptyMessage {
@@ -72,7 +72,7 @@ struct GetAllAppsIntent: AppIntent {
             throw LCGuestAppError("Not a livecontainer URL!")
         }
 
-        try await LaunchAppExtension().launchGuestApp(
+        try await LaunchAppIntent().launchGuestApp(
             bundleName: bundleName,
             containerName: app.containerName,
             forceJIT: false,
