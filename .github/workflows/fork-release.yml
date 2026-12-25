@@ -1,0 +1,123 @@
+# Fork-only: builds LiveContainer + SideStore from ixunuo's forks and publishes the IPA as a release.
+# The upstream build.yml embeds the official SideStore nightly, which lacks this fork's GSA 503 fix.
+name: Fork Release (LiveContainer+SideStore)
+
+on:
+  workflow_dispatch:
+    inputs:
+      sidestore_ref:
+        description: SideStore branch, tag or commit
+        default: LiveContainerSupport
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-release
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      LC_BUILD_CACHE: ${{ github.workspace }}/cache
+    steps:
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '27.2'
+
+      - name: Checkout LiveContainer
+        uses: actions/checkout@v6
+        with:
+          path: lc
+          submodules: recursive
+
+      - name: Checkout SideStore
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ github.repository_owner }}/SideStore
+          ref: ${{ inputs.sidestore_ref }}
+          path: ss
+          submodules: recursive
+
+      - name: Versions
+        run: |
+          set -euo pipefail
+          brew list ldid >/dev/null 2>&1 || brew install ldid
+          SS_SHA=$(git -C ss rev-parse --short=8 HEAD)
+          SS_BASE=$(sed -n 's/^MARKETING_VERSION = //p' ss/Build.xcconfig)
+          echo "LC_SHA=$(git -C lc rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
+          echo "SS_SHA=$SS_SHA" >> "$GITHUB_ENV"
+          echo "SS_VERSION=$SS_BASE-$(date -u +%Y%m%d).$GITHUB_RUN_NUMBER+$SS_SHA" >> "$GITHUB_ENV"
+
+      - name: Build SideStore
+        working-directory: ss
+        run: |
+          set -euo pipefail
+          # same as scripts/ci/workflow.py build()
+          rm -rf AltStore/Resources/Icons.xcassets/Modern/*
+          if ! make -B build BUILD_CONFIG=Release MARKETING_VERSION="$SS_VERSION" > ../ss.log 2>&1; then
+            grep -E "error:" ../ss.log | sort -u | head -40 || true
+            tail -60 ../ss.log; exit 1
+          fi
+          make fakesign >> ../ss.log 2>&1
+          make ipa >> ../ss.log 2>&1
+          ls -la SideStore.ipa
+
+      - name: Build LiveContainer
+        run: |
+          set -euo pipefail
+          if ! lc/scripts/build-archive.sh "$PWD/lc.xcarchive" > lc.log 2>&1; then
+            grep -E "error:" lc.log | sort -u | head -40 || true
+            tail -60 lc.log; exit 1
+          fi
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          SIDESTORE_IPA="$PWD/ss/SideStore.ipa" lc/scripts/package-sidestore.sh "$PWD/lc.xcarchive" "$PWD/LiveContainer+SideStore.ipa"
+
+      - name: Verify
+        run: |
+          set -euo pipefail
+          unzip -q LiveContainer+SideStore.ipa -d check
+          APP=check/Payload/LiveContainer.app
+          SS=$APP/Frameworks/SideStoreApp.framework
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.kdt.livecontainer ] || fail "unexpected bundle identifier"
+          [ "$(plutil -extract CFBundleShortVersionString raw "$SS/Info.plist")" = "$SS_VERSION" ] || fail "embedded SideStore is not the one built here"
+          grep -aqF '<Mac OS X;10.12.6;16G29>' "$SS/SideStore" || fail "GSA 503 client info fix is missing"
+          grep -aqF 'Database/SideStore.sqlite' "$APP/PlugIns/LaunchAppExtension.appex/LaunchAppExtension" || fail "expiry lookup is missing"
+          grep -q 'GetAllAppsIntent' "$APP/PlugIns/LaunchAppExtension.appex/Metadata.appintents/extract.actionsdata" || fail "Open App List action is missing"
+          for x in LaunchAppExtension LiveProcess LiveWidgetExtension ShareExtension; do
+            [ -d "$APP/PlugIns/$x.appex" ] || fail "$x.appex is missing"
+          done
+          echo "LC_VERSION=$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")" >> "$GITHUB_ENV"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SUM=$(shasum -a 256 LiveContainer+SideStore.ipa | cut -d' ' -f1)
+          cat > notes.md <<NOTES
+          LiveContainer $LC_VERSION (\`$LC_SHA\`) + SideStore $SS_VERSION
+
+          未签名的整合包，包含 503 登录修复、App List 和到期显示。
+          用 SideStore 或 iloader 覆盖安装，扩展选 **Keep App Extensions (Use Main Profile)**，不要先删除旧的 LiveContainer。
+
+          SHA-256: \`$SUM\`
+          NOTES
+          gh release create "fork-$LC_VERSION-$GITHUB_RUN_NUMBER" "LiveContainer+SideStore.ipa" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "LiveContainer $LC_VERSION + SideStore (build $GITHUB_RUN_NUMBER)" --notes-file notes.md
+
+      - name: Upload build logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-logs
+          path: "*.log"
+          if-no-files-found: ignore
